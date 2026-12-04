@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -24,11 +25,16 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
 
     private readonly Dictionary<int, TsChannelState> _channels = new();
     private readonly Dictionary<int, TsClientState> _clients = new();
-    private readonly Dictionary<int, int> _connectionClientIds = new();
+    private readonly ConcurrentDictionary<int, int> _connectionClientIds = new();
 
     private Task? _worker;
+    private Task? _arbiter;
+    private readonly SemaphoreSlim _arbiterSignal = new(0, int.MaxValue);
+    private volatile int _knownConnectionCount;
+    private DateTime _lastArbiterSwitch = DateTime.MinValue;
     private ClientWebSocket? _ws;
     private CancellationTokenSource? _authWaitCts;
+    private CancellationTokenSource? _receiveCts;
     private int _connectionId;
     private int _preferredConnectionId;
     private int _ownClientId;
@@ -36,7 +42,7 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
     private string _serverName = "";
     private volatile bool _resyncRequested;
     private volatile bool _fastReconnect;
-    private bool _authenticated;
+    private volatile bool _authenticated;
     private bool _authDenied;
     private readonly Dictionary<string, int> _unknownEvents = new();
     private DateTime _lastPermissionNotice = DateTime.MinValue;
@@ -71,6 +77,11 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         }
 
         _worker = Task.Run(WorkerAsync);
+        if (_arbiter is not { IsCompleted: false })
+        {
+            _arbiter = Task.Run(ArbiterAsync);
+        }
+
         return Task.CompletedTask;
     }
 
@@ -84,6 +95,11 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
             {
                 await Task.WhenAny(_worker, Task.Delay(1500));
             }
+
+            if (_arbiter != null)
+            {
+                await Task.WhenAny(_arbiter, Task.Delay(1500));
+            }
         }
         catch (Exception ex)
         {
@@ -95,6 +111,7 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
     {
         await StopAsync();
         _stop.Dispose();
+        _arbiterSignal.Dispose();
     }
 
     private async Task WorkerAsync()
@@ -108,9 +125,14 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
                 await ConnectAsync(ct);
                 await ReceiveLoopAsync(ct);
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 break;
+            }
+            catch (OperationCanceledException)
+            {
+                // Прервано по запросу ресинка (например, арбитром микрофона) — идём на быстрый реконнект.
+                Log.Info("TS6: требуется полная синхронизация, переподключаюсь");
             }
             catch (Exception ex)
             {
@@ -150,7 +172,7 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
 
                 Publish();
             }
-            else
+            else if (!_fastReconnect)
             {
                 SetStatus(Loc.Tr("Status_Ts6_Reconnecting"));
                 Publish();
@@ -235,6 +257,17 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
             return;
         }
 
+        var json = BuildAuthJson();
+        await ws.SendAsync(
+            new ArraySegment<byte>(Encoding.UTF8.GetBytes(json)),
+            WebSocketMessageType.Text,
+            true,
+            ct);
+        Log.Info("TS6: отправлен запрос авторизации Remote Apps");
+    }
+
+    private string BuildAuthJson()
+    {
         var auth = new
         {
             type = "auth",
@@ -251,13 +284,7 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
             },
         };
 
-        var json = JsonSerializer.Serialize(auth);
-        await ws.SendAsync(
-            new ArraySegment<byte>(Encoding.UTF8.GetBytes(json)),
-            WebSocketMessageType.Text,
-            true,
-            ct);
-        Log.Info("TS6: отправлен запрос авторизации Remote Apps");
+        return JsonSerializer.Serialize(auth);
     }
 
     private async Task ReceiveLoopAsync(CancellationToken ct)
@@ -265,32 +292,41 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         var ws = _ws ?? throw new InvalidOperationException("Нет WebSocket");
         var buffer = new byte[16 * 1024];
         using var accumulator = new MemoryStream();
+        using var receiveCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        _receiveCts = receiveCts;
 
-        while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
+        try
         {
-            var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
-            if (result.MessageType == WebSocketMessageType.Close)
+            while (!receiveCts.IsCancellationRequested && ws.State == WebSocketState.Open)
             {
-                Log.Info($"TS6: клиент закрыл соединение ({ws.CloseStatus})");
-                break;
+                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), receiveCts.Token);
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    Log.Info($"TS6: клиент закрыл соединение ({ws.CloseStatus})");
+                    break;
+                }
+
+                accumulator.Write(buffer, 0, result.Count);
+                if (!result.EndOfMessage)
+                {
+                    continue;
+                }
+
+                var text = Encoding.UTF8.GetString(accumulator.ToArray(), 0, (int)accumulator.Length);
+                accumulator.SetLength(0);
+
+                HandleMessage(text);
+
+                if (_resyncRequested)
+                {
+                    Log.Info("TS6: требуется полная синхронизация, переподключаюсь");
+                    break;
+                }
             }
-
-            accumulator.Write(buffer, 0, result.Count);
-            if (!result.EndOfMessage)
-            {
-                continue;
-            }
-
-            var text = Encoding.UTF8.GetString(accumulator.ToArray(), 0, (int)accumulator.Length);
-            accumulator.SetLength(0);
-
-            HandleMessage(text);
-
-            if (_resyncRequested)
-            {
-                Log.Info("TS6: требуется полная синхронизация, переподключаюсь");
-                break;
-            }
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref _receiveCts, null, receiveCts);
         }
     }
 
@@ -365,6 +401,11 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
                 case "connectStatusChanged":
                     HandleConnectStatus(payload);
                     break;
+                case "soundDeviceListChanged":
+                case "streamInfoReplace":
+                    // Сменилось аудиоустройство или звуковой поток — микрофон мог уйти на другой сервер.
+                    KickArbiter();
+                    break;
                 case "neededPermissions":
                 case "clientNeededPermissions":
                     // Клиент запрашивает подтверждение прав; это не ошибка и не повод для уведомления.
@@ -375,8 +416,15 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
                 case "clientJoined":
                 case "channelMoved":
                 case "serverEdited":
-                    RequestResync("событие " + type);
+                {
+                    var evConn = Int(payload, "connectionId");
+                    if (evConn == 0 || _connectionId == 0 || evConn == _connectionId)
+                    {
+                        RequestResync("событие " + type);
+                    }
+
                     break;
+                }
                 case "clientLeft":
                 case "clientLeftView":
                 case "clientDisconnected":
@@ -397,10 +445,9 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
     private void HandleWrappedEvents(JsonElement payload)
     {
         var connId = Int(payload, "connectionId");
-        if (connId != 0 && _connectionId != 0 && connId != _connectionId)
+        if (_connectionId == 0 || (connId != 0 && connId != _connectionId))
         {
-            // Даже у неактивного подключения смотрим сигналы смены активной вкладки:
-            // self-свойства, self-talk/update, self-move и connectStatus.
+            // Даже у неактивного подключения смотрим сигналы смены активного сервера (речь, микрофон, статус).
             foreach (var prop in payload.EnumerateObject())
             {
                 if (prop.Value.ValueKind != JsonValueKind.Object)
@@ -411,23 +458,19 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
                 switch (prop.Name)
                 {
                     case "clientSelfPropertyUpdated":
-                        HandleSelfProperty(prop.Value);
+                        HandleSelfProperty(prop.Value, connId);
                         break;
                     case "talkStatusChanged":
-                        HandleTalkStatus(prop.Value);
-                        break;
-                    case "clientUpdated":
-                    case "clientPropertiesUpdated":
-                        HandleClientPropertiesUpdated(prop.Value);
+                        HandleTalkStatus(prop.Value, connId);
                         break;
                     case "clientMoved":
-                        HandleClientMoved(prop.Value);
+                        HandleClientMoved(prop.Value, connId);
                         break;
                     case "clientEnterView":
-                        HandleClientEnterView(prop.Value);
+                        HandleClientEnterView(prop.Value, connId);
                         break;
                     case "connectStatusChanged":
-                        HandleConnectStatus(prop.Value);
+                        HandleConnectStatus(prop.Value, connId);
                         break;
                 }
             }
@@ -445,29 +488,36 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
             switch (prop.Name)
             {
                 case "talkStatusChanged":
-                    HandleTalkStatus(prop.Value);
+                    HandleTalkStatus(prop.Value, connId);
+                    break;
+                case "clientSelfPropertyUpdated":
+                    HandleSelfProperty(prop.Value, connId);
+                    break;
+                case "connectStatusChanged":
+                    HandleConnectStatus(prop.Value, connId);
                     break;
                 case "clientEnterView":
-                    HandleClientEnterView(prop.Value);
+                    HandleClientEnterView(prop.Value, connId);
                     break;
                 case "clientUpdated":
-                    HandleClientPropertiesUpdated(prop.Value);
+                case "clientPropertiesUpdated":
+                    HandleClientPropertiesUpdated(prop.Value, connId);
                     break;
                 case "clientMoved":
-                    HandleClientMoved(prop.Value);
+                    HandleClientMoved(prop.Value, connId);
                     break;
                 case "clientLeftView":
                 case "clientLeft":
                 case "clientDisconnected":
-                    HandleClientLeftView(prop.Value);
+                    HandleClientLeftView(prop.Value, connId);
                     break;
                 case "channelCreated":
                 case "channelEdited":
                 case "channelPropertiesUpdated":
-                    HandleChannelUpsert(prop.Value);
+                    HandleChannelUpsert(prop.Value, connId);
                     break;
                 case "channelDeleted":
-                    HandleChannelDeleted(prop.Value);
+                    HandleChannelDeleted(prop.Value, connId);
                     break;
                 case "serverUpdated":
                 case "serverEdited":
@@ -482,16 +532,22 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         }
     }
 
-    private void HandleClientEnterView(JsonElement payload)
+    private static int ResolveConnId(JsonElement payload, int envelopeConnId)
+    {
+        var id = Int(payload, "connectionId");
+        return id != 0 ? id : envelopeConnId;
+    }
+
+    private void HandleClientEnterView(JsonElement payload, int envelopeConnId = 0)
     {
         var clientId = Int(payload, "clientId");
-        var connId = Int(payload, "connectionId");
-        if (connId != 0 && _connectionId != 0 && connId != _connectionId)
+        var connId = ResolveConnId(payload, envelopeConnId);
+        if (_connectionId == 0 || (connId != 0 && connId != _connectionId))
         {
-            // Свой клиент вошёл в канал на другом подключении — значит оно стало активным.
+            // Если наш клиент вошёл в канал на другом сервере — проверим арбитром, ушёл ли туда микрофон.
             if (IsSelfClient(connId, clientId))
             {
-                NoteActiveConnection(connId, "self enter");
+                KickArbiter();
             }
 
             return;
@@ -527,10 +583,10 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         Publish();
     }
 
-    private void HandleClientLeftView(JsonElement payload)
+    private void HandleClientLeftView(JsonElement payload, int envelopeConnId = 0)
     {
-        var connId = Int(payload, "connectionId");
-        if (connId != 0 && _connectionId != 0 && connId != _connectionId)
+        var connId = ResolveConnId(payload, envelopeConnId);
+        if (_connectionId == 0 || (connId != 0 && connId != _connectionId))
         {
             return;
         }
@@ -639,12 +695,13 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
             return;
         }
 
+        _knownConnectionCount = connections.GetArrayLength();
+
         JsonElement chosen = default;
         var found = false;
 
-        // currentConnectionId — активная вкладка сервера по данным самого клиента TS6.
         var currentConnectionId = Int(payload, "currentConnectionId");
-        if (currentConnectionId > 0)
+        if (currentConnectionId > 0 && _preferredConnectionId == 0)
         {
             _preferredConnectionId = currentConnectionId;
             Log.Info($"TS6: currentConnectionId={currentConnectionId}");
@@ -661,7 +718,8 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
 
             var connId = Int(conn, "id");
             var ownId = Int(conn, "clientId");
-            if (connId > 0 && ownId > 0)
+            var isAlive = connId > 0 && ownId > 0 && ConnectionContainsClient(conn, ownId);
+            if (isAlive)
             {
                 _connectionClientIds[connId] = ownId;
             }
@@ -730,7 +788,7 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
                 }
             }
 
-            if (connId > 0 && ownId > 0 && inputHardware && hardwareConnectionId == 0)
+            if (isAlive && inputHardware && hardwareConnectionId == 0)
             {
                 hardwareConnectionId = connId;
             }
@@ -951,10 +1009,10 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         Publish();
     }
 
-    private void HandleChannelUpsert(JsonElement payload)
+    private void HandleChannelUpsert(JsonElement payload, int envelopeConnId = 0)
     {
-        var connId = Int(payload, "connectionId");
-        if (connId != 0 && connId != _connectionId)
+        var connId = ResolveConnId(payload, envelopeConnId);
+        if (_connectionId == 0 || (connId != 0 && connId != _connectionId))
         {
             return;
         }
@@ -994,8 +1052,14 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         Publish();
     }
 
-    private void HandleChannelDeleted(JsonElement payload)
+    private void HandleChannelDeleted(JsonElement payload, int envelopeConnId = 0)
     {
+        var connId = ResolveConnId(payload, envelopeConnId);
+        if (_connectionId == 0 || (connId != 0 && connId != _connectionId))
+        {
+            return;
+        }
+
         var id = Int(payload, "channelId");
         if (id <= 0)
         {
@@ -1010,16 +1074,17 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         Publish();
     }
 
-    private void HandleClientMoved(JsonElement payload)
+    private void HandleClientMoved(JsonElement payload, int envelopeConnId = 0)
     {
-        var connId = Int(payload, "connectionId");
+        var connId = ResolveConnId(payload, envelopeConnId);
         var clientId = Int(payload, "clientId");
-        if (connId != 0 && _connectionId != 0 && connId != _connectionId)
+        if (_connectionId == 0 || (connId != 0 && connId != _connectionId))
         {
-            // Свой клиент переместился на другом подключении — это и есть активный сервер.
+            // Если наш клиент переместился на другом сервере — проверим арбитром, там ли микрофон
+            // (если админ перетащил нас на фоновом сервере без микрофона, оверлей не должен сбиваться).
             if (IsSelfClient(connId, clientId))
             {
-                NoteActiveConnection(connId, "self moved");
+                KickArbiter();
             }
 
             return;
@@ -1085,11 +1150,11 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         Publish();
     }
 
-    private void HandleClientPropertiesUpdated(JsonElement payload)
+    private void HandleClientPropertiesUpdated(JsonElement payload, int envelopeConnId = 0)
     {
-        var connId = Int(payload, "connectionId");
+        var connId = ResolveConnId(payload, envelopeConnId);
         var clientId = Int(payload, "clientId");
-        if (connId != 0 && _connectionId != 0 && connId != _connectionId)
+        if (_connectionId == 0 || (connId != 0 && connId != _connectionId))
         {
             // Обновление неактивного сервера не трогает состояние активного.
             return;
@@ -1115,21 +1180,28 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         Publish();
     }
 
-    private void HandleTalkStatus(JsonElement payload)
+    private void HandleTalkStatus(JsonElement payload, int envelopeConnId = 0)
     {
-        var connId = Int(payload, "connectionId");
+        var connId = ResolveConnId(payload, envelopeConnId);
         var clientId = Int(payload, "clientId");
         var status = Int(payload, "status");
         if (TraceEnabled)
         {
             Log.Info($"TRACE talk conn={connId} client={clientId} status={status} active={_connectionId}");
         }
-        if (connId != 0 && _connectionId != 0 && connId != _connectionId)
+        if (_connectionId == 0 || (connId != 0 && connId != _connectionId))
         {
             // Фактическая речь возможна только на активном сервере; мьют/анмьют — нет.
-            if (status == 1 && IsSelfClient(connId, clientId))
+            if (status == 1 && connId > 0)
             {
-                NoteActiveConnection(connId, "self talk");
+                if (IsSelfClient(connId, clientId))
+                {
+                    NoteActiveConnection(connId, "self talk");
+                }
+                else if (!_connectionClientIds.ContainsKey(connId))
+                {
+                    KickArbiter();
+                }
             }
 
             return;
@@ -1150,26 +1222,37 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         Publish();
     }
 
-    private void HandleSelfProperty(JsonElement payload)
+    private void HandleSelfProperty(JsonElement payload, int envelopeConnId = 0)
     {
-        var connId = Int(payload, "connectionId");
+        var connId = ResolveConnId(payload, envelopeConnId);
         var flag = Str(payload, "flag");
         var newValue = Bool(payload, "newValue");
+
+        if (string.Equals(flag, "inputHardware", StringComparison.OrdinalIgnoreCase))
+        {
+            // Любое изменение владельца микрофона — повод немедленно сверить его с клиентом.
+            KickArbiter();
+        }
 
         if (TraceEnabled)
         {
             Log.Info($"TRACE self conn={connId} flag={flag} value={newValue} active={_connectionId}");
         }
 
-        // Смена активной вкладки TS6 сообщает только flag=inputHardware.
-        // Остальные self-свойства (мьют, звук) приходят и от неактивных серверов — их игнорируем.
-        if (connId != 0 && _connectionId != 0 && connId != _connectionId)
+        if (_connectionId == 0 || (connId != 0 && connId != _connectionId))
         {
-            // Активен тот сервер, который реально захватил микрофон: inputHardware=true.
-            // false от старой вкладки игнорируем.
-            if (string.Equals(flag, "inputHardware", StringComparison.OrdinalIgnoreCase) && newValue)
+            // Активен тот сервер, где реально захвачен микрофон (inputHardware=true) или идёт наша речь (flagTalking=true).
+            if (connId > 0 &&
+                (string.Equals(flag, "inputHardware", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(flag, "flagTalking", StringComparison.OrdinalIgnoreCase)) && newValue)
             {
-                NoteActiveConnection(connId, "inputHardware=true");
+                NoteActiveConnection(connId, flag + "=true");
+            }
+            else if (string.Equals(flag, "inputMuted", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(flag, "outputMuted", StringComparison.OrdinalIgnoreCase))
+            {
+                // При нажатии кнопок звука/микрофона в TS6 активный сервер мог смениться без события inputHardware.
+                KickArbiter();
             }
 
             return;
@@ -1199,16 +1282,36 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         Publish();
     }
 
-    private void HandleConnectStatus(JsonElement payload)
+    private void HandleConnectStatus(JsonElement payload, int envelopeConnId = 0)
     {
-        var connId = Int(payload, "connectionId");
+        var connId = ResolveConnId(payload, envelopeConnId);
         var status = Int(payload, "status");
         Log.Info($"TS6: connectStatus={status} conn={connId} active={_connectionId}");
+        KickArbiter();
 
         if (status == 0)
         {
+            if (connId > 0)
+            {
+                _connectionClientIds.TryRemove(connId, out _);
+            }
+
+            if (_preferredConnectionId == connId)
+            {
+                _preferredConnectionId = 0;
+            }
+
             if (connId == _connectionId || _connectionId == 0)
             {
+                // Если остались другие подключённые серверы (2, 3, 4...) — не уходим в «не подключён»,
+                // а сразу переключаемся на оставшийся живой сервер и ловим, где включат микрофон.
+                if (!_connectionClientIds.IsEmpty)
+                {
+                    _fastReconnect = true;
+                    RequestResync($"сервер {connId} отключён, переключаюсь на другой активный сервер");
+                    return;
+                }
+
                 lock (_stateLock)
                 {
                     _clients.Clear();
@@ -1252,10 +1355,10 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         }
     }
 
-    private void HandleServerProperties(JsonElement payload)
+    private void HandleServerProperties(JsonElement payload, int envelopeConnId = 0)
     {
-        var connId = Int(payload, "connectionId");
-        if (connId != 0 && connId != _connectionId)
+        var connId = ResolveConnId(payload, envelopeConnId);
+        if (_connectionId == 0 || (connId != 0 && connId != _connectionId))
         {
             return;
         }
@@ -1357,10 +1460,289 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
         _status = status;
     }
 
+    private void KickArbiter()
+    {
+        try
+        {
+            _arbiterSignal.Release();
+        }
+        catch (SemaphoreFullException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// Арбитр микрофона. Единственный надёжный маркер активного сервера — inputHardware своего клиента
+    /// в ответе auth: микрофон захвачен ровно одним подключением. Живые события TS6 о смене вкладки
+    /// приходят нерегулярно, поэтому при двух и более подключениях мы сами периодически сверяем флаг
+    /// через короткий отдельный сокет (основной сокет и оверлей это не затрагивает).
+    /// </summary>
+    private async Task ArbiterAsync()
+    {
+        var ct = _stop.Token;
+        while (!ct.IsCancellationRequested)
+        {
+            var kicked = false;
+            try
+            {
+                var interval = (_knownConnectionCount >= 2 || _connectionId == 0) ? 1500 : 15000;
+                kicked = await _arbiterSignal.WaitAsync(interval, ct);
+                if (kicked)
+                {
+                    while (_arbiterSignal.Wait(0))
+                    {
+                    }
+
+                    // Даём TS6 дописать флаги нового владельца микрофона.
+                    await Task.Delay(150, ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            if (!_authenticated || _resyncRequested)
+            {
+                continue;
+            }
+
+            try
+            {
+                await ArbitrateOnceAsync(kicked, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                Log.Info("TS6: арбитр микрофона — " + ex.Message);
+            }
+        }
+    }
+
+    private async Task ArbitrateOnceAsync(bool kicked, CancellationToken ct)
+    {
+        var snapshot = await QueryMicSnapshotAsync(ct);
+        if (snapshot == null)
+        {
+            return;
+        }
+
+        _knownConnectionCount = snapshot.Value.ConnectionCount;
+        var active = _connectionId;
+        var connected = snapshot.Value.ConnectedIds;
+        var owners = snapshot.Value.HardwareConnections;
+
+        if (TraceEnabled)
+        {
+            Log.Info($"TRACE арбитр: серверов={connected.Count} [{string.Join(',', connected)}], микрофон=[{string.Join(',', owners)}], активное={active}, kicked={kicked}");
+        }
+
+        var target = 0;
+        var reason = "";
+
+        if (owners.Count > 0)
+        {
+            if (!owners.Contains(active))
+            {
+                target = owners[0];
+                reason = $"арбитр: микрофон на сервере {target}";
+            }
+        }
+        else if (connected.Count > 0 && (active == 0 || !connected.Contains(active)))
+        {
+            // Микрофон пока ни на одном из оставшихся серверов не активирован,
+            // но активный сервер был закрыт — сразу показываем живой сервер и ждём включения микрофона.
+            target = connected[0];
+            reason = $"арбитр: переключение на живой сервер {target}";
+        }
+
+        if (target <= 0 || target == active)
+        {
+            return;
+        }
+
+        if (active != 0 && DateTime.UtcNow - _lastArbiterSwitch < TimeSpan.FromMilliseconds(1500))
+        {
+            return;
+        }
+
+        _lastArbiterSwitch = DateTime.UtcNow;
+        NoteActiveConnection(target, reason);
+    }
+
+    private readonly record struct MicSnapshot(int ConnectionCount, List<int> ConnectedIds, List<int> HardwareConnections);
+
+    /// <summary>Отдельный короткий сокет: auth → читаем, на каких подключениях inputHardware=true у своего клиента.</summary>
+    private async Task<MicSnapshot?> QueryMicSnapshotAsync(CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(_getApiKey()))
+        {
+            return null;
+        }
+
+        using var ws = new ClientWebSocket();
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(TimeSpan.FromSeconds(5));
+
+        try
+        {
+            await ws.ConnectAsync(new Uri($"ws://127.0.0.1:{_port}/"), cts.Token);
+            await ws.SendAsync(
+                new ArraySegment<byte>(Encoding.UTF8.GetBytes(BuildAuthJson())),
+                WebSocketMessageType.Text,
+                true,
+                cts.Token);
+
+            var buffer = new byte[16 * 1024];
+            using var accumulator = new MemoryStream();
+            while (ws.State == WebSocketState.Open)
+            {
+                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), cts.Token);
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    return null;
+                }
+
+                accumulator.Write(buffer, 0, result.Count);
+                if (!result.EndOfMessage)
+                {
+                    continue;
+                }
+
+                var text = Encoding.UTF8.GetString(accumulator.ToArray(), 0, (int)accumulator.Length);
+                accumulator.SetLength(0);
+
+                using var doc = JsonDocument.Parse(text);
+                var root = doc.RootElement;
+                if (Str(root, "type") != "auth")
+                {
+                    continue;
+                }
+
+                if (root.TryGetProperty("status", out var status) && status.ValueKind == JsonValueKind.Object && Int(status, "code") != 0)
+                {
+                    return null;
+                }
+
+                if (!root.TryGetProperty("payload", out var payload) ||
+                    !payload.TryGetProperty("connections", out var connections) ||
+                    connections.ValueKind != JsonValueKind.Array)
+                {
+                    return null;
+                }
+
+                var count = 0;
+                var connectedIds = new List<int>();
+                var owners = new List<int>();
+                var aliveIds = new HashSet<int>();
+                foreach (var conn in connections.EnumerateArray())
+                {
+                    if (conn.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    var connId = Int(conn, "id");
+                    var ownId = Int(conn, "clientId");
+                    if (connId <= 0)
+                    {
+                        continue;
+                    }
+
+                    count++;
+                    if (ownId <= 0 || !ConnectionContainsClient(conn, ownId))
+                    {
+                        continue;
+                    }
+
+                    aliveIds.Add(connId);
+                    connectedIds.Add(connId);
+                    _connectionClientIds[connId] = ownId;
+
+                    if (!conn.TryGetProperty("clientInfos", out var infos) ||
+                        infos.ValueKind != JsonValueKind.Array)
+                    {
+                        continue;
+                    }
+
+                    foreach (var info in infos.EnumerateArray())
+                    {
+                        if (Int(info, "id") != ownId ||
+                            !info.TryGetProperty("properties", out var props) ||
+                            props.ValueKind != JsonValueKind.Object)
+                        {
+                            continue;
+                        }
+
+                        if (Has(props, "inputHardware") && Bool(props, "inputHardware"))
+                        {
+                            owners.Add(connId);
+                        }
+
+                        break;
+                    }
+                }
+
+                foreach (var key in _connectionClientIds.Keys)
+                {
+                    if (!aliveIds.Contains(key))
+                    {
+                        _connectionClientIds.TryRemove(key, out _);
+                    }
+                }
+
+                return new MicSnapshot(Math.Max(count, connectedIds.Count), connectedIds, owners);
+            }
+
+            return null;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (WebSocketException)
+        {
+            return null;
+        }
+        finally
+        {
+            try
+            {
+                ws.Abort();
+            }
+            catch
+            {
+            }
+        }
+    }
+
     private void RequestResync(string reason)
     {
+        if (_resyncRequested)
+        {
+            return;
+        }
+
         _resyncRequested = true;
         Log.Info("TS6: нужна полная синхронизация — " + reason);
+
+        var receiveCts = _receiveCts;
+        if (receiveCts != null)
+        {
+            try
+            {
+                receiveCts.Cancel();
+            }
+            catch
+            {
+            }
+        }
     }
 
     /// <summary>
@@ -1370,7 +1752,7 @@ public sealed class Ts6RemoteAppSource : ITeamSpeakSource
     /// </summary>
     private void NoteActiveConnection(int connId, string reason)
     {
-        if (connId <= 0 || connId == _connectionId)
+        if (connId <= 0 || connId == _connectionId || _resyncRequested)
         {
             return;
         }

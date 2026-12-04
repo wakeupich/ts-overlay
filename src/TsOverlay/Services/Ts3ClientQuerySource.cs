@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -32,7 +33,7 @@ public sealed class Ts3ClientQuerySource : ITeamSpeakSource
     private readonly object _stateLock = new();
     private readonly Dictionary<int, TsClientState> _clients = new();
     private readonly Dictionary<int, TsChannelState> _channels = new();
-    private readonly Dictionary<int, int> _ownClientIdsByHandler = new();
+    private readonly ConcurrentDictionary<int, int> _ownClientIdsByHandler = new();
     private readonly StringBuilder _responseBuffer = new();
 
     private Task? _worker;
@@ -130,8 +131,8 @@ public sealed class Ts3ClientQuerySource : ITeamSpeakSource
                         throw new IOException("ClientQuery: обрыв чтения", _readTask.Exception);
                     }
 
-                    // Периодически (раз в 4 с) проверяем, не сменился ли активный микрофон
-                    if (DateTime.UtcNow - _lastMicCheck > TimeSpan.FromSeconds(4))
+                    // Периодически (раз в 2 с) проверяем, не сменился ли активный микрофон
+                    if (DateTime.UtcNow - _lastMicCheck > TimeSpan.FromSeconds(2))
                     {
                         _lastMicCheck = DateTime.UtcNow;
                         var micId = await FindActiveMicHandlerAsync();
@@ -250,11 +251,13 @@ public sealed class Ts3ClientQuerySource : ITeamSpeakSource
                 handlers.Add(1);
             }
 
+            var connectedHandlers = new List<int>();
             foreach (var hid in handlers)
             {
                 var useRes = await CommandAsync($"use schandlerid={hid}");
                 if (!useRes.Ok)
                 {
+                    _ownClientIdsByHandler.TryRemove(hid, out _);
                     continue;
                 }
 
@@ -262,15 +265,18 @@ public sealed class Ts3ClientQuerySource : ITeamSpeakSource
                 var whoItems = Ts3Protocol.ParseResponse(whoRes.Response).Items;
                 if (!whoRes.Ok || whoItems.Count == 0)
                 {
+                    _ownClientIdsByHandler.TryRemove(hid, out _);
                     continue;
                 }
 
                 var ownClid = Ts3Protocol.Int(whoItems[0], "clid");
                 if (ownClid <= 0)
                 {
+                    _ownClientIdsByHandler.TryRemove(hid, out _);
                     continue;
                 }
 
+                connectedHandlers.Add(hid);
                 _ownClientIdsByHandler[hid] = ownClid;
 
                 var varRes = await CommandAsync($"clientvariable clid={ownClid} client_input_hardware");
@@ -281,7 +287,22 @@ public sealed class Ts3ClientQuerySource : ITeamSpeakSource
                 }
             }
 
-            return handlers[0];
+            int fallback;
+            if (connectedHandlers.Count > 0)
+            {
+                fallback = (_activeMicHandlerId > 0 && connectedHandlers.Contains(_activeMicHandlerId))
+                    ? _activeMicHandlerId
+                    : connectedHandlers[0];
+            }
+            else
+            {
+                fallback = (_activeMicHandlerId > 0 && handlers.Contains(_activeMicHandlerId))
+                    ? _activeMicHandlerId
+                    : handlers[0];
+            }
+
+            await CommandAsync($"use schandlerid={fallback}");
+            return fallback;
         }
         catch (Exception ex)
         {
@@ -579,15 +600,20 @@ public sealed class Ts3ClientQuerySource : ITeamSpeakSource
                 // Если заговорил сам пользователь на другой вкладке:
                 if (status == 1 && schandlerid > 0 && _activeMicHandlerId > 0 && schandlerid != _activeMicHandlerId)
                 {
-                    var isSelf = (clid == _ownClientId) ||
-                                 (_ownClientIdsByHandler.TryGetValue(schandlerid, out var knownId) && knownId == clid);
-
-                    if (isSelf)
+                    if (_ownClientIdsByHandler.TryGetValue(schandlerid, out var knownId))
                     {
-                        Log.Info($"TS3: речь на сервере schandlerid={schandlerid}, переключаем сервер");
-                        _activeMicHandlerId = schandlerid;
-                        _needsRefresh = true;
-                        break;
+                        if (knownId == clid)
+                        {
+                            Log.Info($"TS3: речь на сервере schandlerid={schandlerid}, переключаем сервер");
+                            _activeMicHandlerId = schandlerid;
+                            _needsRefresh = true;
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        // Неизвестный ещё обработчик — форсируем внеочередную проверку микрофона.
+                        _lastMicCheck = DateTime.MinValue;
                     }
                 }
 
@@ -619,15 +645,22 @@ public sealed class Ts3ClientQuerySource : ITeamSpeakSource
                 if (fields.ContainsKey("client_input_hardware"))
                 {
                     var hasHardware = Ts3Protocol.Bool(fields, "client_input_hardware");
-                    var isSelf = (schandlerid == _activeMicHandlerId && clid == _ownClientId) ||
-                                 (_ownClientIdsByHandler.TryGetValue(schandlerid, out var myClid) && myClid == clid);
-
-                    if (hasHardware && isSelf && schandlerid > 0 && schandlerid != _activeMicHandlerId)
+                    if (hasHardware && schandlerid > 0 && schandlerid != _activeMicHandlerId)
                     {
-                        Log.Info($"TS3: кнопка «Включить микрофон» нажата на сервере schandlerid={schandlerid}! Переключаем оверлей.");
-                        _activeMicHandlerId = schandlerid;
-                        _needsRefresh = true;
-                        break;
+                        if (_ownClientIdsByHandler.TryGetValue(schandlerid, out var myClid))
+                        {
+                            if (myClid == clid)
+                            {
+                                Log.Info($"TS3: кнопка «Включить микрофон» нажата на сервере schandlerid={schandlerid}! Переключаем оверлей.");
+                                _activeMicHandlerId = schandlerid;
+                                _needsRefresh = true;
+                                break;
+                            }
+                        }
+                        else
+                        {
+                            _lastMicCheck = DateTime.MinValue;
+                        }
                     }
                 }
 
@@ -665,13 +698,14 @@ public sealed class Ts3ClientQuerySource : ITeamSpeakSource
                 {
                     if (schandlerid > 0)
                     {
-                        _ownClientIdsByHandler.Remove(schandlerid);
+                        _ownClientIdsByHandler.TryRemove(schandlerid, out _);
                     }
                     if (schandlerid == _activeMicHandlerId)
                     {
                         _activeMicHandlerId = -1;
                     }
                 }
+                _lastMicCheck = DateTime.MinValue;
                 _needsRefresh = true;
                 break;
             }
